@@ -1,0 +1,9 @@
+# Local secrets & runtime data
+.env
+data/
+backups/
+
+# Python / OS noise
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,19 @@
+{$WEBUI_DOMAIN} {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+		# Wait 30s for Cloudflare's edge to sync, then let Let's Encrypt validate directly.
+		# Avoids 120s timeouts in Caddy's local propagation pre-check under split-horizon DNS.
+		propagation_delay 30s
+		propagation_timeout -1
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		# Explicitly allow same-origin mic & camera for French Call Mode and homework photos
+		Permissions-Policy "camera=(self), microphone=(self), geolocation=()"
+		-Server
+	}
+
+	reverse_proxy open-webui:8080
+}

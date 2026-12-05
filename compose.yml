@@ -1,0 +1,125 @@
+services:
+  caddy:
+    build:
+      context: ./docker/caddy
+    container_name: study-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      WEBUI_DOMAIN: ${WEBUI_DOMAIN:?Set WEBUI_DOMAIN in .env}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:?Set CLOUDFLARE_API_TOKEN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/caddy/data:/data
+      - ./data/caddy/config:/config
+    depends_on:
+      open-webui:
+        condition: service_healthy
+    networks:
+      - study-net
+
+  open-webui:
+    build:
+      context: ./docker/open-webui
+      args:
+        OPEN_WEBUI_TAG: ${OPEN_WEBUI_TAG:-main}
+    container_name: study-open-webui
+    restart: unless-stopped
+    environment:
+      # Core URL, Session & Worker Safety
+      WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY:?Set WEBUI_SECRET_KEY in .env}
+      WEBUI_URL: https://${WEBUI_DOMAIN:?Set WEBUI_DOMAIN in .env}
+      CORS_ALLOW_ORIGIN: https://${WEBUI_DOMAIN:?Set WEBUI_DOMAIN in .env}
+      WEBUI_SESSION_COOKIE_SECURE: "true"
+      UVICORN_WORKERS: "1"
+
+      # Native Function Calling, Knowledge Base Shell & Hybrid RAG
+      ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS: "false"
+      DEFAULT_MODEL_PARAMS: '{"function_calling":"native"}'
+      ENABLE_KB_EXEC: "true"
+      ENABLE_RAG_HYBRID_SEARCH: "true"
+
+      # Automatic PDF/Image -> Markdown Extraction via internal Gemini sidecar
+      CONTENT_EXTRACTION_ENGINE: external
+      EXTERNAL_DOCUMENT_LOADER_URL: http://gemini-stt-proxy:5051
+      EXTERNAL_DOCUMENT_LOADER_API_KEY: ${STT_PROXY_API_KEY:?Set STT_PROXY_API_KEY in .env}
+
+      # Bilingual Neural TTS via internal openai-edge-tts sidecar
+      AUDIO_TTS_ENGINE: openai
+      AUDIO_TTS_OPENAI_API_BASE_URL: http://openai-edge-tts:5050/v1
+      AUDIO_TTS_OPENAI_API_KEY: ${EDGE_TTS_API_KEY:?Set EDGE_TTS_API_KEY in .env}
+      AUDIO_TTS_MODEL: tts-1
+      AUDIO_TTS_VOICE: de-DE-FlorianMultilingualNeural
+      AUDIO_TTS_SPLIT_ON: punctuation
+
+      # Bilingual DE/FR Speech-to-Text via internal Gemini STT proxy
+      AUDIO_STT_ENGINE: openai
+      AUDIO_STT_OPENAI_API_BASE_URL: http://gemini-stt-proxy:5051/v1
+      AUDIO_STT_OPENAI_API_KEY: ${STT_PROXY_API_KEY:?Set STT_PROXY_API_KEY in .env}
+      AUDIO_STT_MODEL: ${GEMINI_STT_MODEL:-gemini-3.5-flash-lite}
+
+      # Privacy & Teen Trust Hardening (Hides student chats/exports in Admin UI)
+      ENABLE_ADMIN_CHAT_ACCESS: "false"
+      ENABLE_ADMIN_EXPORT: "false"
+      BYPASS_ADMIN_ACCESS_CONTROL: "false"
+      ENABLE_COMMUNITY_SHARING: "false"
+
+      # Artifact Sandbox CSP (Allows inline JS + KaTeX CDN, blocks outbound fetch/connect)
+      IFRAME_CSP: "default-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net data: blob:; connect-src 'none';"
+    volumes:
+      - ./data/open-webui:/app/backend/data
+    depends_on:
+      openai-edge-tts:
+        condition: service_started
+      gemini-stt-proxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    networks:
+      - study-net
+
+  openai-edge-tts:
+    image: travisvn/openai-edge-tts:latest
+    container_name: study-edge-tts
+    restart: unless-stopped
+    environment:
+      API_KEY: ${EDGE_TTS_API_KEY:?Set EDGE_TTS_API_KEY in .env}
+      PORT: "5050"
+      DEFAULT_VOICE: de-DE-FlorianMultilingualNeural
+      DEFAULT_RESPONSE_FORMAT: mp3
+      DEFAULT_SPEED: "0.95"
+      REQUIRE_API_KEY: "True"
+      REMOVE_FILTER: "False"
+      EXPAND_API: "True"
+    networks:
+      - study-net
+
+  gemini-stt-proxy:
+    build:
+      context: ./services/gemini-stt-proxy
+    container_name: study-gemini-stt
+    restart: unless-stopped
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?Set GEMINI_API_KEY in .env}
+      PROXY_API_KEY: ${STT_PROXY_API_KEY:?Set STT_PROXY_API_KEY in .env}
+      GEMINI_STT_MODEL: ${GEMINI_STT_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_DOC_MODEL: ${GEMINI_DOC_MODEL:-gemini-4-hydrogen}
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5051/health', timeout=3)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - study-net
+
+networks:
+  study-net:
+    driver: bridge

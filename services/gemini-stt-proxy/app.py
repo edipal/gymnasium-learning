@@ -1,0 +1,318 @@
+"""Lightweight Gemini sidecar for Open WebUI (Speech-to-Text + Document Extraction).
+
+Exposes two Open WebUI-compatible endpoints over the private Docker network using
+a single Google AI Studio API key (GEMINI_API_KEY):
+1. POST /v1/audio/transcriptions — OpenAI-compatible STT with German/French code-switching
+2. PUT  /process                 — Open WebUI External Document Loader (PDF/image -> Markdown)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import logging
+import os
+import re
+import tempfile
+from pathlib import Path
+from typing import Optional
+from urllib.parse import unquote
+
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse, PlainTextResponse
+from google import genai
+from google.genai import types
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("gemini-proxy")
+
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+PROXY_API_KEY = os.environ.get("PROXY_API_KEY", "").strip()
+DEFAULT_STT_MODEL = os.environ.get("GEMINI_STT_MODEL", "gemini-3.5-flash-lite").strip()
+DEFAULT_DOC_MODEL = os.environ.get("GEMINI_DOC_MODEL", "gemini-4-hydrogen").strip()
+
+# Gemini inline payload limit is 20 MB; upload larger PDFs via the Files API.
+INLINE_BYTE_LIMIT = 18 * 1024 * 1024
+
+if not GEMINI_API_KEY:
+    raise RuntimeError("GEMINI_API_KEY environment variable is required")
+
+client = genai.Client(api_key=GEMINI_API_KEY)
+
+app = FastAPI(title="Gemini Open WebUI Audio & Document Bridge", docs_url=None, redoc_url=None)
+
+AUDIO_EXT_TO_MIME = {
+    ".webm": "audio/webm",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mp3",
+    ".mpeg": "audio/mp3",
+    ".mpga": "audio/mp3",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+}
+
+TEXT_EXTENSIONS = {
+    ".md",
+    ".markdown",
+    ".txt",
+    ".csv",
+    ".tsv",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".xml",
+    ".html",
+    ".htm",
+}
+
+GEMINI_DOC_EXT_TO_MIME = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+}
+
+BASE_TRANSCRIPTION_PROMPT = (
+    "Transcribe the spoken audio verbatim into plain text.\n"
+    "Rules:\n"
+    "- The speaker is a German secondary-school student who may speak German, French, "
+    "or mix German and French within the same sentence (code-switching).\n"
+    "- Keep every spoken word in its original spoken language. NEVER translate between German and French.\n"
+    "- When French words or phrases are spoken (even hesitantly or with a German accent), "
+    "transcribe them in proper French spelling with accents (e.g., 'je suis allé', 'c’est', 'où').\n"
+    "- Output ONLY the raw transcript with standard punctuation. No timestamps, no speaker labels, "
+    "no markdown, no quotes, and no explanations.\n"
+    "- If the audio contains only silence, clicks, breathing, or unintelligible background noise, "
+    "return an empty string."
+)
+
+DOCUMENT_TO_MARKDOWN_PROMPT = (
+    "Convert the entire attached document faithfully into clean GitHub-Flavored Markdown.\n"
+    "Strict rules:\n"
+    "- Extract EVERY page completely in its original language (German, French, or English). "
+    "NEVER summarize, skip sections, or translate.\n"
+    "- Preserve heading hierarchy, bullet/numbered lists, and multi-column layouts in natural reading order.\n"
+    "- Convert all tables into clean Markdown tables without dropping cells or columns.\n"
+    "- Transcribe all math, physics, and chemistry formulas accurately in LaTeX ($...$ inline, $$...$$ display), "
+    "preserving German decimal commas (e.g. 3,5), unit brackets (e.g. [F] = 1 N), chemical state symbols "
+    "(s), (l), (g), (aq), and all German umlauts and French accents.\n"
+    "- For diagrams, circuits, graphs, or technical drawings, insert a concise [Diagram: ...] description "
+    "capturing all labels, axes, units, and key values.\n"
+    "- Output ONLY the Markdown content itself — no introductory sentence, no commentary, and no outer "
+    "```markdown code fence."
+)
+
+OUTER_MD_FENCE_RE = re.compile(r"^\s*```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+def verify_auth(authorization: Optional[str] = Header(default=None)) -> None:
+    if not PROXY_API_KEY:
+        return
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Bearer token")
+    token = authorization.removeprefix("Bearer ").strip()
+    if not hmac.compare_digest(token, PROXY_API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+
+def resolve_audio_mime(upload: UploadFile) -> str:
+    content_type = (upload.content_type or "").split(";", 1)[0].strip().lower()
+    if content_type.startswith("audio/") and content_type != "audio/octet-stream":
+        return "audio/mp3" if content_type == "audio/mpeg" else content_type
+    suffix = Path(upload.filename or "").suffix.lower()
+    return AUDIO_EXT_TO_MIME.get(suffix, "audio/webm")
+
+
+def resolve_doc_mime(filename: str, content_type_header: Optional[str]) -> str:
+    content_type = (content_type_header or "").split(";", 1)[0].strip().lower()
+    suffix = Path(filename).suffix.lower()
+    if suffix in GEMINI_DOC_EXT_TO_MIME:
+        return GEMINI_DOC_EXT_TO_MIME[suffix]
+    if content_type in GEMINI_DOC_EXT_TO_MIME.values():
+        return content_type
+    if suffix in TEXT_EXTENSIONS or content_type.startswith("text/"):
+        return content_type or "text/plain"
+    return content_type or "application/octet-stream"
+
+
+def build_stt_prompt(language: Optional[str], extra_prompt: Optional[str]) -> str:
+    parts = [BASE_TRANSCRIPTION_PROMPT]
+    if language:
+        parts.append(f"Primary expected language hint: {language} (still preserve any code-switched words).")
+    if extra_prompt:
+        parts.append(f"Additional domain context: {extra_prompt}")
+    return "\n".join(parts)
+
+
+def transcribe_sync(audio_bytes: bytes, mime_type: str, model_name: str, instruction: str) -> str:
+    audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=mime_type)
+    response = client.models.generate_content(
+        model=model_name,
+        contents=[instruction, audio_part],
+        config=types.GenerateContentConfig(temperature=0.0),
+    )
+    return (response.text or "").strip()
+
+
+def extract_document_sync(doc_bytes: bytes, mime_type: str, filename: str) -> str:
+    uploaded_file = None
+    tmp_path: Optional[Path] = None
+    try:
+        if len(doc_bytes) <= INLINE_BYTE_LIMIT:
+            doc_input = types.Part.from_bytes(data=doc_bytes, mime_type=mime_type)
+        else:
+            suffix = Path(filename).suffix or ".pdf"
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(doc_bytes)
+                tmp_path = Path(tmp.name)
+            uploaded_file = client.files.upload(
+                file=str(tmp_path),
+                config=types.UploadFileConfig(mime_type=mime_type),
+            )
+            doc_input = uploaded_file
+
+        response = client.models.generate_content(
+            model=DEFAULT_DOC_MODEL,
+            contents=[DOCUMENT_TO_MARKDOWN_PROMPT, doc_input],
+            config=types.GenerateContentConfig(temperature=0.0),
+        )
+        markdown = (response.text or "").strip()
+        fence_match = OUTER_MD_FENCE_RE.match(markdown)
+        if fence_match:
+            markdown = fence_match.group(1).strip()
+        return markdown
+    finally:
+        if uploaded_file is not None and getattr(uploaded_file, "name", None):
+            try:
+                client.files.delete(name=uploaded_file.name)
+            except Exception:
+                logger.warning("Failed to delete temporary Gemini file %s", uploaded_file.name)
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {
+        "status": "ok",
+        "stt_model": DEFAULT_STT_MODEL,
+        "doc_model": DEFAULT_DOC_MODEL,
+    }
+
+
+@app.post("/v1/audio/transcriptions", dependencies=[Depends(verify_auth)])
+async def create_transcription(
+    file: UploadFile = File(...),
+    model: Optional[str] = Form(default=None),
+    language: Optional[str] = Form(default=None),
+    prompt: Optional[str] = Form(default=None),
+    response_format: Optional[str] = Form(default="json"),
+):
+    audio_bytes = await file.read()
+    if len(audio_bytes) < 100:
+        logger.info("Ignoring empty/tiny audio payload (%d bytes)", len(audio_bytes))
+        return PlainTextResponse("") if response_format == "text" else JSONResponse({"text": ""})
+
+    mime_type = resolve_audio_mime(file)
+    # Ignore dummy OpenAI model names like "whisper-1" and use DEFAULT_STT_MODEL instead
+    requested_model = (model or "").strip()
+    target_model = (
+        requested_model
+        if requested_model.startswith("gemini-")
+        else DEFAULT_STT_MODEL
+    )
+    instruction = build_stt_prompt(language, prompt)
+
+    try:
+        text = await asyncio.to_thread(
+            transcribe_sync, audio_bytes, mime_type, target_model, instruction
+        )
+    except Exception as exc:
+        logger.exception("Gemini transcription failed (model=%s, mime=%s)", target_model, mime_type)
+        raise HTTPException(status_code=502, detail=f"Gemini transcription error: {exc}") from exc
+
+    logger.info(
+        "Transcribed %d bytes (%s) with %s -> %d chars",
+        len(audio_bytes),
+        mime_type,
+        target_model,
+        len(text),
+    )
+
+    if response_format == "text":
+        return PlainTextResponse(text)
+    return JSONResponse({"text": text})
+
+
+@app.put("/process", dependencies=[Depends(verify_auth)])
+@app.post("/process", dependencies=[Depends(verify_auth)])
+async def process_document(
+    request: Request,
+    x_filename: Optional[str] = Header(default="document.pdf", alias="X-Filename"),
+    content_type: Optional[str] = Header(default=None, alias="Content-Type"),
+):
+    filename = unquote(x_filename or "document.pdf")
+    raw_bytes = await request.body()
+    if not raw_bytes:
+        return JSONResponse({"page_content": "", "metadata": {"source": filename}})
+
+    mime_type = resolve_doc_mime(filename, content_type)
+    suffix = Path(filename).suffix.lower()
+
+    # Pass plain text / Markdown / CSV / JSON through directly at zero API cost
+    if suffix in TEXT_EXTENSIONS or mime_type.startswith("text/"):
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw_bytes.decode("latin-1", errors="replace")
+        logger.info("Passed text document '%s' (%d bytes) straight through", filename, len(raw_bytes))
+        return JSONResponse(
+            {
+                "page_content": text,
+                "metadata": {"source": filename, "content_type": mime_type, "extractor": "passthrough"},
+            }
+        )
+
+    if mime_type not in GEMINI_DOC_EXT_TO_MIME.values():
+        raise HTTPException(
+            status_code=415,
+            detail=(
+                f"Unsupported document type '{mime_type}' for '{filename}'. "
+                "Upload PDF, Markdown/Text, or image files."
+            ),
+        )
+
+    try:
+        markdown = await asyncio.to_thread(extract_document_sync, raw_bytes, mime_type, filename)
+    except Exception as exc:
+        logger.exception("Gemini document extraction failed (file=%s, mime=%s)", filename, mime_type)
+        raise HTTPException(status_code=502, detail=f"Gemini document extraction error: {exc}") from exc
+
+    logger.info(
+        "Extracted '%s' (%d bytes, %s) with %s -> %d chars Markdown",
+        filename,
+        len(raw_bytes),
+        mime_type,
+        DEFAULT_DOC_MODEL,
+        len(markdown),
+    )
+
+    return JSONResponse(
+        {
+            "page_content": markdown,
+            "metadata": {
+                "source": filename,
+                "content_type": mime_type,
+                "extractor": f"gemini:{DEFAULT_DOC_MODEL}",
+            },
+        }
+    )
