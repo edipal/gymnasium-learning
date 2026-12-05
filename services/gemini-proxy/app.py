@@ -2,8 +2,9 @@
 
 Runs 100% on official paid Google Gemini APIs via a single GEMINI_API_KEY:
 1. POST /v1/audio/speech         — OpenAI-compatible TTS via gemini-3.8-flash-tts
-2. POST /v1/audio/transcriptions — OpenAI-compatible STT via gemini-3.5-transcribe (or Flash)
-3. PUT  /process                 — Open WebUI External Document Loader (PDF/image -> Markdown)
+2. GET  /v1/audio/voices         — Lists Gemini prebuilt multilingual voices for Open WebUI UI
+3. POST /v1/audio/transcriptions — OpenAI-compatible STT via gemini-3.5-transcribe (or Flash)
+4. PUT  /process                 — Open WebUI External Document Loader (PDF/image -> Markdown)
 """
 
 from __future__ import annotations
@@ -46,6 +47,18 @@ if not GEMINI_API_KEY:
 client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": "v1beta"})
 
 app = FastAPI(title="Gemini Open WebUI Unified Bridge (TTS/STT/Docs)", docs_url=None, redoc_url=None)
+
+GEMINI_VOICES = [
+    {"id": "Puck", "name": "Puck (Multilingual)"},
+    {"id": "Aoede", "name": "Aoede (Multilingual)"},
+    {"id": "Kore", "name": "Kore (Multilingual)"},
+    {"id": "Charon", "name": "Charon (Multilingual)"},
+    {"id": "Zephyr", "name": "Zephyr (Multilingual)"},
+    {"id": "Leda", "name": "Leda (Multilingual)"},
+    {"id": "Callirrhoe", "name": "Callirrhoe (Multilingual)"},
+    {"id": "Fenrir", "name": "Fenrir (Multilingual)"},
+    {"id": "Orus", "name": "Orus (Multilingual)"},
+]
 
 # Map standard OpenAI fallback voice names to Gemini prebuilt multilingual voices
 OPENAI_TO_GEMINI_VOICE = {
@@ -128,6 +141,8 @@ DOCUMENT_TO_MARKDOWN_PROMPT = (
 )
 
 OUTER_MD_FENCE_RE = re.compile(r"^\s*```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
+LATEX_BLOCK_RE = re.compile(r"\$\$(.*?)\$\$|\$([^$\n]+)\$|\\\[(.*?)\\\]|\\\((.*?)\\\)", re.DOTALL)
+LATEX_RAW_HINT_RE = re.compile(r"\\(?:begin|end|mid|cdot|frac|sqrt|mathbb|quad|aligned|text|Delta|varphi|neq|pm|approx)\b")
 
 
 class SpeechRequest(BaseModel):
@@ -146,6 +161,102 @@ def verify_auth(authorization: Optional[str] = Header(default=None)) -> None:
     token = authorization.removeprefix("Bearer ").strip()
     if not hmac.compare_digest(token, PROXY_API_KEY):
         raise HTTPException(status_code=401, detail="Invalid API key")
+
+
+def latex_to_german_speech(expr: str) -> str:
+    """Convert a LaTeX math expression into natural spoken German so TTS stays in German."""
+    s = expr
+    # Remove environment wrappers & alignment/spacing tokens
+    s = re.sub(r"\\begin\{[^}]+\}", "", s)
+    s = re.sub(r"\\end\{[^}]+\}", "", s)
+    # Line breaks inside aligned/cases blocks become natural pauses (must run before \s spacing strip)
+    s = re.sub(r"\\\\\s*", ". ", s)
+    s = re.sub(r"\\(?:q?quad\b|,|;|!|:|\s)", " ", s)
+    s = s.replace("\\left", "").replace("\\right", "")
+    s = s.replace("&", " ")
+
+    # Unwrap \text{...} / \mathrm{...} / \operatorname{...}
+    s = re.sub(r"\\(?:text|mathrm|mathbf|operatorname)\{([^}]*)\}", r" \1 ", s)
+
+    # Fractions & roots (simple non-nested forms)
+    s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r" \1 geteilt durch \2 ", s)
+    s = re.sub(r"\\sqrt\{([^{}]+)\}", r" Wurzel aus \1 ", s)
+
+    # Blackboard bold sets (German Grade 8 math)
+    s = re.sub(r"\\mathbb\{L\}", " Lösungsmenge L ", s)
+    s = re.sub(r"\\mathbb\{D\}", " Definitionsmenge D ", s)
+    s = re.sub(r"\\mathbb\{R\}", " reelle Zahlen ", s)
+    s = re.sub(r"\\mathbb\{Q\}", " rationale Zahlen ", s)
+    s = re.sub(r"\\mathbb\{Z\}", " ganze Zahlen ", s)
+    s = re.sub(r"\\mathbb\{N\}", " natürliche Zahlen ", s)
+
+    # German equivalence command bar (\mid or | followed by operation)
+    s = re.sub(r"\\mid\b", ", Strich ", s)
+    s = re.sub(r"\|\s*(?=[+\-:·*])", ", Strich ", s)
+
+    # Common operators & Greek symbols
+    replacements = [
+        (r"\\setminus\b", " ohne "),
+        (r"\\cdot\b", " mal "),
+        (r"\\times\b", " mal "),
+        (r"\\div\b", " geteilt durch "),
+        (r"\\pm\b", " plus minus "),
+        (r"\\neq\b", " ungleich "),
+        (r"\\approx\b", " ungefähr "),
+        (r"\\leq\b", " kleiner gleich "),
+        (r"\\geq\b", " größer gleich "),
+        (r"\\rightarrow\b", " reagiert zu "),
+        (r"\\to\b", " nach "),
+        (r"\\Delta\b", " Delta "),
+        (r"\\varphi\b", " Phi "),
+        (r"\\phi\b", " Phi "),
+        (r"\\rho\b", " Rho "),
+        (r"\\theta\b", " Theta "),
+        (r"\\pi\b", " Pi "),
+    ]
+    for pat, rep in replacements:
+        s = re.sub(pat, rep, s)
+
+    # Exponents
+    s = re.sub(r"\^\{([^}]+)\}", r" hoch \1 ", s)
+    s = re.sub(r"\^([0-9a-zA-Z])", r" hoch \1 ", s)
+    # Strip remaining braces and unknown backslash commands
+    s = s.replace("\\{", " ").replace("\\}", " ")
+    s = re.sub(r"\\[a-zA-Z]+", " ", s)
+    s = s.replace("{", " ").replace("}", " ")
+
+    # Verbalize bare math symbols inside the formula
+    s = s.replace("=", " gleich ")
+    s = s.replace("+", " plus ")
+    s = s.replace("–", " minus ")
+    s = s.replace("-", " minus ")
+    s = s.replace(":", " geteilt durch ")
+    s = s.replace("·", " mal ")
+    s = s.replace("*", " mal ")
+
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\s+([.,])", r"\1", s)
+    return s
+
+
+def prepare_tts_text(text: str) -> str:
+    """Clean Markdown and convert LaTeX math to spoken German before sending to Gemini TTS."""
+    # Open WebUI splits messages by punctuation; sometimes a chunk contains raw LaTeX
+    # whose opening/closing $$ was in an adjacent chunk.
+    if LATEX_BLOCK_RE.search(text):
+        cleaned = LATEX_BLOCK_RE.sub(
+            lambda m: " " + latex_to_german_speech(next(g for g in m.groups() if g is not None)) + " ",
+            text,
+        )
+    elif LATEX_RAW_HINT_RE.search(text):
+        cleaned = latex_to_german_speech(text)
+    else:
+        cleaned = text
+
+    # Strip leftover markdown formatting characters that can confuse TTS
+    cleaned = re.sub(r"[`*_#]+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or text.strip()
 
 
 def resolve_audio_mime(upload: UploadFile) -> str:
@@ -256,6 +367,21 @@ def synthesize_speech_sync(text: str, voice_name: str, model_name: str) -> bytes
     raise RuntimeError("Gemini TTS response contained no audio bytes")
 
 
+def extract_interaction_text(interaction: object) -> str:
+    direct = getattr(interaction, "output_text", None)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    outputs = getattr(interaction, "outputs", None) or []
+    chunks: list[str] = []
+    for item in outputs:
+        txt = getattr(item, "text", None)
+        if isinstance(txt, str) and txt.strip():
+            chunks.append(txt.strip())
+        elif isinstance(item, dict) and isinstance(item.get("text"), str):
+            chunks.append(item["text"].strip())
+    return " ".join(chunks).strip()
+
+
 def build_stt_prompt(language: Optional[str], extra_prompt: Optional[str]) -> str:
     parts = [BASE_TRANSCRIPTION_PROMPT]
     if language:
@@ -272,21 +398,33 @@ def transcribe_sync(
     model_name: str,
     instruction: str,
 ) -> str:
-    # Specialized gemini-*-transcribe models use the Interactions API + Files API
+    # Specialized gemini-*-transcribe models use the Interactions API with typed AudioContent
     if "transcribe" in model_name.lower() and hasattr(client, "interactions"):
         uploaded = None
         tmp_path: Optional[Path] = None
         try:
-            suffix = Path(filename or "audio.webm").suffix or ".webm"
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(audio_bytes)
-                tmp_path = Path(tmp.name)
-            uploaded = client.files.upload(
-                file=str(tmp_path),
-                config=types.UploadFileConfig(mime_type=mime_type),
-            )
-            response = client.interactions.create(model=model_name, input=[uploaded])
-            return (getattr(response, "output_text", None) or "").strip()
+            if len(audio_bytes) <= INLINE_BYTE_LIMIT:
+                audio_item = {
+                    "type": "audio",
+                    "data": base64.b64encode(audio_bytes).decode("ascii"),
+                    "mime_type": mime_type,
+                }
+            else:
+                suffix = Path(filename or "audio.webm").suffix or ".webm"
+                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                    tmp.write(audio_bytes)
+                    tmp_path = Path(tmp.name)
+                uploaded = client.files.upload(
+                    file=str(tmp_path),
+                    config=types.UploadFileConfig(mime_type=mime_type),
+                )
+                audio_item = {
+                    "type": "audio",
+                    "uri": uploaded.uri,
+                    "mime_type": getattr(uploaded, "mime_type", None) or mime_type,
+                }
+            response = client.interactions.create(model=model_name, input=[audio_item])
+            return extract_interaction_text(response)
         finally:
             if uploaded is not None and getattr(uploaded, "name", None):
                 try:
@@ -353,19 +491,25 @@ def health() -> dict[str, str]:
     }
 
 
+@app.get("/v1/audio/voices", dependencies=[Depends(verify_auth)])
+def list_voices() -> dict[str, list[dict[str, str]]]:
+    return {"voices": GEMINI_VOICES}
+
+
 @app.post("/v1/audio/speech", dependencies=[Depends(verify_auth)])
 async def create_speech(req: SpeechRequest):
-    text = (req.input or "").strip()
-    if not text:
+    raw_text = (req.input or "").strip()
+    if not raw_text:
         raise HTTPException(status_code=400, detail="TTS input text is empty")
 
+    spoken_text = prepare_tts_text(raw_text)
     requested_voice = (req.voice or DEFAULT_TTS_VOICE).strip()
     voice_name = OPENAI_TO_GEMINI_VOICE.get(requested_voice.lower(), requested_voice)
     requested_model = (req.model or "").strip()
     target_model = requested_model if requested_model.startswith("gemini-") else DEFAULT_TTS_MODEL
 
     try:
-        wav_bytes = await asyncio.to_thread(synthesize_speech_sync, text, voice_name, target_model)
+        wav_bytes = await asyncio.to_thread(synthesize_speech_sync, spoken_text, voice_name, target_model)
         out_bytes, media_type = await asyncio.to_thread(
             transcode_wav, wav_bytes, req.response_format or "mp3", req.speed or 1.0
         )
@@ -375,7 +519,7 @@ async def create_speech(req: SpeechRequest):
 
     logger.info(
         "Synthesized %d chars with %s (voice=%s) -> %d bytes (%s)",
-        len(text),
+        len(spoken_text),
         target_model,
         voice_name,
         len(out_bytes),
