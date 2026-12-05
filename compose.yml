@@ -42,24 +42,24 @@ services:
       ENABLE_KB_EXEC: "true"
       ENABLE_RAG_HYBRID_SEARCH: "true"
 
-      # Automatic PDF/Image -> Markdown Extraction via internal Gemini sidecar
+      # Automatic PDF/Image -> Markdown Extraction via unified Gemini proxy
       CONTENT_EXTRACTION_ENGINE: external
-      EXTERNAL_DOCUMENT_LOADER_URL: http://gemini-stt-proxy:5051
-      EXTERNAL_DOCUMENT_LOADER_API_KEY: ${STT_PROXY_API_KEY:?Set STT_PROXY_API_KEY in .env}
+      EXTERNAL_DOCUMENT_LOADER_URL: http://gemini-proxy:5051
+      EXTERNAL_DOCUMENT_LOADER_API_KEY: ${GEMINI_PROXY_API_KEY:?Set GEMINI_PROXY_API_KEY in .env}
 
-      # Bilingual Neural TTS via internal openai-edge-tts sidecar
+      # Bilingual Neural TTS via Gemini 3.8 Flash TTS (through gemini-proxy)
       AUDIO_TTS_ENGINE: openai
-      AUDIO_TTS_OPENAI_API_BASE_URL: http://openai-edge-tts:5050/v1
-      AUDIO_TTS_OPENAI_API_KEY: ${EDGE_TTS_API_KEY:?Set EDGE_TTS_API_KEY in .env}
-      AUDIO_TTS_MODEL: tts-1
-      AUDIO_TTS_VOICE: de-DE-FlorianMultilingualNeural
+      AUDIO_TTS_OPENAI_API_BASE_URL: http://gemini-proxy:5051/v1
+      AUDIO_TTS_OPENAI_API_KEY: ${GEMINI_PROXY_API_KEY:?Set GEMINI_PROXY_API_KEY in .env}
+      AUDIO_TTS_MODEL: ${GEMINI_TTS_MODEL:-gemini-3.8-flash-tts}
+      AUDIO_TTS_VOICE: ${GEMINI_TTS_VOICE:-Puck}
       AUDIO_TTS_SPLIT_ON: punctuation
 
-      # Bilingual DE/FR Speech-to-Text via internal Gemini STT proxy
+      # Bilingual DE/FR Speech-to-Text via Gemini 3.5 Transcribe (through gemini-proxy)
       AUDIO_STT_ENGINE: openai
-      AUDIO_STT_OPENAI_API_BASE_URL: http://gemini-stt-proxy:5051/v1
-      AUDIO_STT_OPENAI_API_KEY: ${STT_PROXY_API_KEY:?Set STT_PROXY_API_KEY in .env}
-      AUDIO_STT_MODEL: ${GEMINI_STT_MODEL:-gemini-3.5-flash-lite}
+      AUDIO_STT_OPENAI_API_BASE_URL: http://gemini-proxy:5051/v1
+      AUDIO_STT_OPENAI_API_KEY: ${GEMINI_PROXY_API_KEY:?Set GEMINI_PROXY_API_KEY in .env}
+      AUDIO_STT_MODEL: ${GEMINI_STT_MODEL:-gemini-3.5-transcribe}
 
       # Privacy & Teen Trust Hardening (Hides student chats/exports in Admin UI)
       ENABLE_ADMIN_CHAT_ACCESS: "false"
@@ -72,9 +72,7 @@ services:
     volumes:
       - ./data/open-webui:/app/backend/data
     depends_on:
-      openai-edge-tts:
-        condition: service_started
-      gemini-stt-proxy:
+      gemini-proxy:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
@@ -85,31 +83,17 @@ services:
     networks:
       - study-net
 
-  openai-edge-tts:
-    image: travisvn/openai-edge-tts:latest
-    container_name: study-edge-tts
-    restart: unless-stopped
-    environment:
-      API_KEY: ${EDGE_TTS_API_KEY:?Set EDGE_TTS_API_KEY in .env}
-      PORT: "5050"
-      DEFAULT_VOICE: de-DE-FlorianMultilingualNeural
-      DEFAULT_RESPONSE_FORMAT: mp3
-      DEFAULT_SPEED: "0.95"
-      REQUIRE_API_KEY: "True"
-      REMOVE_FILTER: "False"
-      EXPAND_API: "True"
-    networks:
-      - study-net
-
-  gemini-stt-proxy:
+  gemini-proxy:
     build:
-      context: ./services/gemini-stt-proxy
-    container_name: study-gemini-stt
+      context: ./services/gemini-proxy
+    container_name: study-gemini-proxy
     restart: unless-stopped
     environment:
       GEMINI_API_KEY: ${GEMINI_API_KEY:?Set GEMINI_API_KEY in .env}
-      PROXY_API_KEY: ${STT_PROXY_API_KEY:?Set STT_PROXY_API_KEY in .env}
-      GEMINI_STT_MODEL: ${GEMINI_STT_MODEL:-gemini-3.5-flash-lite}
+      PROXY_API_KEY: ${GEMINI_PROXY_API_KEY:?Set GEMINI_PROXY_API_KEY in .env}
+      GEMINI_TTS_MODEL: ${GEMINI_TTS_MODEL:-gemini-3.8-flash-tts}
+      GEMINI_TTS_VOICE: ${GEMINI_TTS_VOICE:-Puck}
+      GEMINI_STT_MODEL: ${GEMINI_STT_MODEL:-gemini-3.5-transcribe}
       GEMINI_DOC_MODEL: ${GEMINI_DOC_MODEL:-gemini-4-hydrogen}
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5051/health', timeout=3)\""]

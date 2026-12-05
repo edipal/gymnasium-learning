@@ -631,7 +631,7 @@ def main() -> int:
                 },
                 "filterIds": ["google_search_tool"],
                 "knowledge": kb_ref(kb_lessing),
-                "voice": {"tts_voice": "de-DE-FlorianMultilingualNeural"},
+                "voice": {"tts_voice": "Puck"},
             },
         },
         {
@@ -657,7 +657,7 @@ def main() -> int:
                 },
                 "filterIds": ["google_search_tool"],
                 "knowledge": kb_ref(kb_francais),
-                "voice": {"tts_voice": "fr-FR-VivienneMultilingualNeural"},
+                "voice": {"tts_voice": "Aoede"},
             },
         },
         {
@@ -683,7 +683,7 @@ def main() -> int:
                 },
                 "knowledge": kb_ref(kb_lessing) + kb_ref(kb_francais),
                 "skillIds": ["french_artifact_ui_kit"],
-                "voice": {"tts_voice": "de-DE-SeraphinaMultilingualNeural"},
+                "voice": {"tts_voice": "Kore"},
             },
         },
     ]

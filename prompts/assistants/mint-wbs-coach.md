@@ -16,7 +16,7 @@
   - Builtin Tools (`Knowledge Base`, `Memory`, `Notes`): `ON`
   - Citations: `ON`
 - **Knowledge:** Attach `KB_Lessing_Methoden_Curricula`
-- **Voice (TTS Voice):** `de-DE-FlorianMultilingualNeural`
+- **Voice (TTS Voice):** `Puck` *(Gemini 3.8 Flash TTS prebuilt multilingual voice)*
 
 ---
 

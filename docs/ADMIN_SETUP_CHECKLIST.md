@@ -44,8 +44,8 @@ After it finishes:
 Most TTS/STT env vars are pre-configured by `compose.yml`. Verify these in the UI:
 
 ### Audio (`Admin Panel -> Settings -> Audio`)
-- **TTS Engine:** `OpenAI` | **Base URL:** `http://openai-edge-tts:5050/v1` | **Model:** `tts-1` | **Default Voice:** `de-DE-FlorianMultilingualNeural` | **Response Splitting:** `Punctuation`
-- **STT Engine:** `OpenAI` | **Base URL:** `http://gemini-stt-proxy:5051/v1` | **Model:** `gemini-3.5-flash-lite` (or your `.env` `GEMINI_STT_MODEL`)
+- **TTS Engine:** `OpenAI` | **Base URL:** `http://gemini-proxy:5051/v1` | **Model:** `gemini-3.8-flash-tts` | **Default Voice:** `Puck` | **Response Splitting:** `Punctuation`
+- **STT Engine:** `OpenAI` | **Base URL:** `http://gemini-proxy:5051/v1` | **Model:** `gemini-3.5-transcribe` (or `gemini-3.5-flash-lite` in `.env`)
 - **Voice Calls Mode:** `Standard` (preserves Per-Model TTS Voices and full Socratic System Prompts)
 
 ### Default Interface Settings (`Admin Panel -> Settings -> General -> Default Interface Settings`)
@@ -65,7 +65,7 @@ Most TTS/STT env vars are pre-configured by `compose.yml`. Verify these in the U
 
 1. **Verify Automatic Gemini PDF-to-Markdown (`Admin Panel -> Settings -> Documents`):**
    - Content Extraction Engine: `External` *(pre-configured by `compose.yml`)*
-   - External Document Loader URL: `http://gemini-stt-proxy:5051` *(Open WebUI automatically sends `PUT /process`; PDFs & images are converted to clean Markdown + LaTeX + tables via Gemini, while `.md`/`.txt` pass straight through at zero API cost)*
+   - External Document Loader URL: `http://gemini-proxy:5051` *(Open WebUI automatically sends `PUT /process`; PDFs & images are converted to clean Markdown + LaTeX + tables via Gemini, while `.md`/`.txt` pass straight through at zero API cost)*
    - Hybrid Search (`ENABLE_RAG_HYBRID_SEARCH`): `ON`
    - PDF Loader Mode: `Page Mode` -> Click **Save**
 2. **Create Scoped Knowledge Bases (`Workspace -> Knowledge`):**

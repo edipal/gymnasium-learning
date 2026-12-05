@@ -9,9 +9,8 @@ All internal services communicate exclusively over a private Docker bridge netwo
 | Service | Container | Internal Endpoint | Role |
 |---|---|---|---|
 | **caddy** | `study-caddy` | `:443` -> `open-webui:8080` | Custom `xcaddy` build with `caddy-dns/cloudflare` for trusted Let's Encrypt TLS on `$WEBUI_DOMAIN` (zero open router ports, zero Root CA installs on devices) |
-| **open-webui** | `study-open-webui` | `http://open-webui:8080` | Open WebUI + pre-installed `google-genai>=1.68.0,<3`, Native Function Calling, Hybrid RAG, `ENABLE_KB_EXEC=true`, hardened null-origin Artifact sandbox, privacy lockdown |
-| **openai-edge-tts** | `study-edge-tts` | `http://openai-edge-tts:5050/v1` | Bilingual neural TTS (`de-DE-FlorianMultilingualNeural`, `fr-FR-VivienneMultilingualNeural`, `de-DE-SeraphinaMultilingualNeural`) |
-| **gemini-stt-proxy** | `study-gemini-stt` | `http://gemini-stt-proxy:5051` | Lightweight FastAPI sidecar using `google-genai` for **both** bilingual DE/FR Speech-to-Text (`/v1/audio/transcriptions`) and automatic PDF/image-to-Markdown extraction (`PUT /process`) |
+| **open-webui** | `study-open-webui` | `http://open-webui:8080` | Open WebUI + pre-installed `google-genai`, Native Function Calling, Hybrid RAG, `ENABLE_KB_EXEC=true`, hardened null-origin Artifact sandbox, privacy lockdown |
+| **gemini-proxy** | `study-gemini-proxy` | `http://gemini-proxy:5051` | Unified FastAPI sidecar on your single `GEMINI_API_KEY` for **TTS** (`gemini-3.8-flash-tts`), **STT** (`gemini-3.5-transcribe` / Flash), and **PDF -> Markdown** (`gemini-4-hydrogen`) |
 
 ---
 
@@ -86,11 +85,11 @@ Sign in at `https://<WEBUI_DOMAIN>` (default login `admin@<WEBUI_DOMAIN>` + `ADM
 
 ## Repository Contents
 
-- `compose.yml` — Full 4-service Docker Compose definition
+- `compose.yml` — Full 3-service Docker Compose definition (`caddy`, `open-webui`, `gemini-proxy`)
 - `Caddyfile` — Reverse proxy for `$WEBUI_DOMAIN` with Cloudflare DNS-01 (`propagation_delay 30s`, `propagation_timeout -1`) + camera/microphone `Permissions-Policy`
 - `docker/caddy/Dockerfile` — Multi-stage `xcaddy` build with `github.com/caddy-dns/cloudflare`
-- `docker/open-webui/Dockerfile` — Extends `ghcr.io/open-webui/open-webui` with `google-genai>=1.68.0,<3`
-- `services/gemini-stt-proxy/` — Dual-purpose Gemini sidecar (OpenAI-compatible STT + Open WebUI External Document Loader for automatic PDF -> Markdown)
+- `docker/open-webui/Dockerfile` — Extends `ghcr.io/open-webui/open-webui` with `google-genai`
+- `services/gemini-proxy/` — Unified Gemini sidecar (TTS via `gemini-3.8-flash-tts`, STT via `gemini-3.5-transcribe`, PDF -> Markdown via `gemini-4-hydrogen`)
 - `prompts/assistants/` — Production prompts for `mint-wbs-coach`, `coach-francais`, `pruefungs-trainer`, and Voice Mode
 - `prompts/slash-commands/commands.md` — All 7 one-click Open WebUI slash commands
 - `prompts/skills/French_Artifact_UI_Kit.md` — Reusable QWERTZ accent toolbar & French `speechSynthesis` skill

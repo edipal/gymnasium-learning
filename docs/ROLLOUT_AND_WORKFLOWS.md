@@ -69,6 +69,6 @@ Do **not** index multi-year Grade 8–10 textbooks in full into vector RAG (it l
 | Week | Scope | 15-Minute Co-Design Session | Milestone |
 |---|---|---|---|
 | **Week 1: Quick Win** | 1 STEM subject (next upcoming exam) | Sign off on Privacy Agreement, install PWA (`https://<WEBUI_DOMAIN>`), set up desk stand/split-screen + first Folder Note, test `/quiz` & `/tipp`, tweak 2 lines of mentor tone | 2 voluntary `/quiz` Artifacts + 1 real `/tipp` |
-| **Week 2: French & Voice** | Add *Französisch* (*À plus! 3*) | Pin active *Unité* Note + Folder prompt, unlock `coach-francais` + `/vokabeln` + `/dialog`, pick `Vivienne` vs `Remy` at `0.90x`, leave room for private Call Mode | 2 solo 10-minute French sessions |
+| **Week 2: French & Voice** | Add *Französisch* (*À plus! 3*) | Pin active *Unité* Note + Folder prompt, unlock `coach-francais` + `/vokabeln` + `/dialog`, pick a Gemini multilingual voice (`Aoede`, `Leda`, or `Zephyr`) at `0.90x`, leave room for private Call Mode | 2 solo 10-minute French sessions |
 | **Week 3: New Sciences** | Add *Chemie* & *NwT* | Pin Buchner *Basiswissen* + NwT scripts, test Vision on *Stoff-/Teilchenebene* & DIN 406 sketches, set up physical error-binder dividers | Uses `/tipp` on Chem/NwT + logs 1 binder entry |
 | **Week 4: WBS, GFS & Autonomy** | Add *WBS* & *GFS* | Demo `/klassenarbeit`, `/sprachmittlung`, WBS *Bewerten* with Search Grounding, and GFS handout check; 10-min Beta Review, then step back | All 6 Phase 1 subjects + GFS live; parent checks Analytics monthly |

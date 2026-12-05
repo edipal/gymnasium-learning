@@ -15,7 +15,7 @@
   - Web Search: `Available (Default OFF)` (attach `google_search_tool` filter)
   - Builtin Tools (`Knowledge Base`, `Memory`, `Notes`): `ON`
 - **Knowledge:** Attach `KB_Francais_A2_Lessing`
-- **Voice (TTS Voice):** `fr-FR-VivienneMultilingualNeural` *(or `fr-FR-RemyMultilingualNeural`)*
+- **Voice (TTS Voice):** `Aoede` *(or `Leda` / `Zephyr` — Gemini 3.8 Flash TTS prebuilt multilingual voices)*
 
 ---
 

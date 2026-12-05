@@ -13,19 +13,17 @@ fi
 cp "${EXAMPLE_FILE}" "${ENV_FILE}"
 
 WEBUI_SECRET="$(openssl rand -hex 32)"
-EDGE_KEY="$(openssl rand -hex 24)"
-STT_KEY="$(openssl rand -hex 24)"
+PROXY_KEY="$(openssl rand -hex 24)"
 ADMIN_INIT_PWD="$(openssl rand -base64 18 | tr -dc 'A-Za-z0-9' | head -c 20)"
 
-# Portable in-place replacement (GNU & BSD sed compatible via temp file)
-awk -v webui="${WEBUI_SECRET}" -v edge="${EDGE_KEY}" -v stt="${STT_KEY}" -v admin_pwd="${ADMIN_INIT_PWD}" '
+# Portable in-place replacement (GNU & BSD compatible via temp file)
+awk -v webui="${WEBUI_SECRET}" -v proxy="${PROXY_KEY}" -v admin_pwd="${ADMIN_INIT_PWD}" '
   /^WEBUI_SECRET_KEY=/ { print "WEBUI_SECRET_KEY=" webui; next }
-  /^EDGE_TTS_API_KEY=/ { print "EDGE_TTS_API_KEY=" edge; next }
-  /^STT_PROXY_API_KEY=/ { print "STT_PROXY_API_KEY=" stt; next }
+  /^GEMINI_PROXY_API_KEY=/ { print "GEMINI_PROXY_API_KEY=" proxy; next }
   /^ADMIN_INITIAL_PASSWORD=/ { print "ADMIN_INITIAL_PASSWORD=" admin_pwd; next }
   { print }
 ' "${ENV_FILE}" > "${ENV_FILE}.tmp" && mv "${ENV_FILE}.tmp" "${ENV_FILE}"
 
 chmod 600 "${ENV_FILE}"
-echo "Created ${ENV_FILE} with generated internal secrets."
-echo "Next: edit ${ENV_FILE} and set CLOUDFLARE_API_TOKEN and GEMINI_API_KEY."
+echo "Created ${ENV_FILE} with generated internal secrets and initial Admin password."
+echo "Next: edit ${ENV_FILE} and set WEBUI_DOMAIN, ADMIN_EMAIL, CLOUDFLARE_API_TOKEN, and GEMINI_API_KEY."

@@ -1,45 +1,61 @@
-"""Lightweight Gemini sidecar for Open WebUI (Speech-to-Text + Document Extraction).
+"""Unified Google Gemini sidecar for Open WebUI (TTS + STT + Document Extraction).
 
-Exposes two Open WebUI-compatible endpoints over the private Docker network using
-a single Google AI Studio API key (GEMINI_API_KEY):
-1. POST /v1/audio/transcriptions — OpenAI-compatible STT with German/French code-switching
-2. PUT  /process                 — Open WebUI External Document Loader (PDF/image -> Markdown)
+Runs 100% on official paid Google Gemini APIs via a single GEMINI_API_KEY:
+1. POST /v1/audio/speech         — OpenAI-compatible TTS via gemini-3.8-flash-tts
+2. POST /v1/audio/transcriptions — OpenAI-compatible STT via gemini-3.5-transcribe (or Flash)
+3. PUT  /process                 — Open WebUI External Document Loader (PDF/image -> Markdown)
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
+import io
 import logging
 import os
 import re
+import subprocess
 import tempfile
+import wave
 from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from google import genai
 from google.genai import types
+from pydantic import BaseModel
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("gemini-proxy")
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 PROXY_API_KEY = os.environ.get("PROXY_API_KEY", "").strip()
-DEFAULT_STT_MODEL = os.environ.get("GEMINI_STT_MODEL", "gemini-3.5-flash-lite").strip()
+DEFAULT_TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts").strip()
+DEFAULT_TTS_VOICE = os.environ.get("GEMINI_TTS_VOICE", "Puck").strip()
+DEFAULT_STT_MODEL = os.environ.get("GEMINI_STT_MODEL", "gemini-3.5-transcribe").strip()
 DEFAULT_DOC_MODEL = os.environ.get("GEMINI_DOC_MODEL", "gemini-4-hydrogen").strip()
 
-# Gemini inline payload limit is 20 MB; upload larger PDFs via the Files API.
 INLINE_BYTE_LIMIT = 18 * 1024 * 1024
 
 if not GEMINI_API_KEY:
     raise RuntimeError("GEMINI_API_KEY environment variable is required")
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": "v1beta"})
 
-app = FastAPI(title="Gemini Open WebUI Audio & Document Bridge", docs_url=None, redoc_url=None)
+app = FastAPI(title="Gemini Open WebUI Unified Bridge (TTS/STT/Docs)", docs_url=None, redoc_url=None)
+
+# Map standard OpenAI fallback voice names to Gemini prebuilt multilingual voices
+OPENAI_TO_GEMINI_VOICE = {
+    "alloy": "Puck",
+    "echo": "Charon",
+    "fable": "Zephyr",
+    "onyx": "Charon",
+    "nova": "Aoede",
+    "shimmer": "Kore",
+}
 
 AUDIO_EXT_TO_MIME = {
     ".webm": "audio/webm",
@@ -114,6 +130,14 @@ DOCUMENT_TO_MARKDOWN_PROMPT = (
 OUTER_MD_FENCE_RE = re.compile(r"^\s*```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
 
 
+class SpeechRequest(BaseModel):
+    model: Optional[str] = None
+    input: str
+    voice: Optional[str] = None
+    response_format: Optional[str] = "mp3"
+    speed: Optional[float] = 1.0
+
+
 def verify_auth(authorization: Optional[str] = Header(default=None)) -> None:
     if not PROXY_API_KEY:
         return
@@ -144,6 +168,94 @@ def resolve_doc_mime(filename: str, content_type_header: Optional[str]) -> str:
     return content_type or "application/octet-stream"
 
 
+def wrap_pcm_as_wav(audio_bytes: bytes, sample_rate: int = 24000) -> bytes:
+    if audio_bytes[:4] == b"RIFF":
+        return audio_bytes
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(audio_bytes)
+    return buf.getvalue()
+
+
+def transcode_wav(wav_bytes: bytes, target_format: str, speed: float = 1.0) -> tuple[bytes, str]:
+    fmt = (target_format or "mp3").lower().strip()
+    clamped_speed = max(0.5, min(2.0, float(speed or 1.0)))
+    needs_speed = abs(clamped_speed - 1.0) > 0.02
+
+    if fmt == "wav" and not needs_speed:
+        return wav_bytes, "audio/wav"
+
+    ffmpeg_formats = {
+        "mp3": ("mp3", "libmp3lame", "audio/mpeg"),
+        "opus": ("ogg", "libopus", "audio/ogg"),
+        "aac": ("adts", "aac", "audio/aac"),
+        "flac": ("flac", "flac", "audio/flac"),
+        "wav": ("wav", "pcm_s16le", "audio/wav"),
+    }
+    muxer, codec, media_type = ffmpeg_formats.get(fmt, ("mp3", "libmp3lame", "audio/mpeg"))
+
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "wav", "-i", "pipe:0"]
+    if needs_speed:
+        cmd += ["-filter:a", f"atempo={clamped_speed:.2f}"]
+    cmd += ["-c:a", codec]
+    if codec == "libmp3lame":
+        cmd += ["-b:a", "128k"]
+    cmd += ["-f", muxer, "pipe:1"]
+
+    proc = subprocess.run(cmd, input=wav_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg transcoding failed: {proc.stderr.decode('utf-8', errors='replace')}")
+    return proc.stdout, media_type
+
+
+def synthesize_speech_sync(text: str, voice_name: str, model_name: str) -> bytes:
+    """Synthesize speech using Gemini TTS (Interactions API with generate_content fallback)."""
+    if hasattr(client, "interactions"):
+        try:
+            interaction = client.interactions.create(
+                model=model_name,
+                input=[
+                    {
+                        "type": "user_input",
+                        "content": [{"type": "text", "text": text}],
+                    }
+                ],
+                response_format={"type": "audio"},
+                generation_config={"speech_config": [{"voice": voice_name}]},
+            )
+            audio_obj = getattr(interaction, "output_audio", None)
+            if audio_obj is not None and getattr(audio_obj, "data", None):
+                raw_data = audio_obj.data
+                raw_bytes = base64.b64decode(raw_data) if isinstance(raw_data, str) else bytes(raw_data)
+                return wrap_pcm_as_wav(raw_bytes)
+        except Exception as exc:
+            logger.warning("Interactions TTS failed (%s); falling back to generate_content", exc)
+
+    response = client.models.generate_content(
+        model=model_name,
+        contents=text,
+        config=types.GenerateContentConfig(
+            response_modalities=["AUDIO"],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+                )
+            ),
+        ),
+    )
+    parts = response.candidates[0].content.parts
+    for part in parts:
+        inline = getattr(part, "inline_data", None)
+        if inline and getattr(inline, "data", None):
+            raw_data = inline.data
+            raw_bytes = base64.b64decode(raw_data) if isinstance(raw_data, str) else bytes(raw_data)
+            return wrap_pcm_as_wav(raw_bytes)
+    raise RuntimeError("Gemini TTS response contained no audio bytes")
+
+
 def build_stt_prompt(language: Optional[str], extra_prompt: Optional[str]) -> str:
     parts = [BASE_TRANSCRIPTION_PROMPT]
     if language:
@@ -153,7 +265,37 @@ def build_stt_prompt(language: Optional[str], extra_prompt: Optional[str]) -> st
     return "\n".join(parts)
 
 
-def transcribe_sync(audio_bytes: bytes, mime_type: str, model_name: str, instruction: str) -> str:
+def transcribe_sync(
+    audio_bytes: bytes,
+    mime_type: str,
+    filename: str,
+    model_name: str,
+    instruction: str,
+) -> str:
+    # Specialized gemini-*-transcribe models use the Interactions API + Files API
+    if "transcribe" in model_name.lower() and hasattr(client, "interactions"):
+        uploaded = None
+        tmp_path: Optional[Path] = None
+        try:
+            suffix = Path(filename or "audio.webm").suffix or ".webm"
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(audio_bytes)
+                tmp_path = Path(tmp.name)
+            uploaded = client.files.upload(
+                file=str(tmp_path),
+                config=types.UploadFileConfig(mime_type=mime_type),
+            )
+            response = client.interactions.create(model=model_name, input=[uploaded])
+            return (getattr(response, "output_text", None) or "").strip()
+        finally:
+            if uploaded is not None and getattr(uploaded, "name", None):
+                try:
+                    client.files.delete(name=uploaded.name)
+                except Exception:
+                    logger.warning("Failed to delete temporary audio file %s", uploaded.name)
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
     audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=mime_type)
     response = client.models.generate_content(
         model=model_name,
@@ -204,9 +346,42 @@ def extract_document_sync(doc_bytes: bytes, mime_type: str, filename: str) -> st
 def health() -> dict[str, str]:
     return {
         "status": "ok",
+        "tts_model": DEFAULT_TTS_MODEL,
+        "tts_voice": DEFAULT_TTS_VOICE,
         "stt_model": DEFAULT_STT_MODEL,
         "doc_model": DEFAULT_DOC_MODEL,
     }
+
+
+@app.post("/v1/audio/speech", dependencies=[Depends(verify_auth)])
+async def create_speech(req: SpeechRequest):
+    text = (req.input or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="TTS input text is empty")
+
+    requested_voice = (req.voice or DEFAULT_TTS_VOICE).strip()
+    voice_name = OPENAI_TO_GEMINI_VOICE.get(requested_voice.lower(), requested_voice)
+    requested_model = (req.model or "").strip()
+    target_model = requested_model if requested_model.startswith("gemini-") else DEFAULT_TTS_MODEL
+
+    try:
+        wav_bytes = await asyncio.to_thread(synthesize_speech_sync, text, voice_name, target_model)
+        out_bytes, media_type = await asyncio.to_thread(
+            transcode_wav, wav_bytes, req.response_format or "mp3", req.speed or 1.0
+        )
+    except Exception as exc:
+        logger.exception("Gemini TTS failed (model=%s, voice=%s)", target_model, voice_name)
+        raise HTTPException(status_code=502, detail=f"Gemini TTS error: {exc}") from exc
+
+    logger.info(
+        "Synthesized %d chars with %s (voice=%s) -> %d bytes (%s)",
+        len(text),
+        target_model,
+        voice_name,
+        len(out_bytes),
+        media_type,
+    )
+    return Response(content=out_bytes, media_type=media_type)
 
 
 @app.post("/v1/audio/transcriptions", dependencies=[Depends(verify_auth)])
@@ -223,18 +398,18 @@ async def create_transcription(
         return PlainTextResponse("") if response_format == "text" else JSONResponse({"text": ""})
 
     mime_type = resolve_audio_mime(file)
-    # Ignore dummy OpenAI model names like "whisper-1" and use DEFAULT_STT_MODEL instead
     requested_model = (model or "").strip()
-    target_model = (
-        requested_model
-        if requested_model.startswith("gemini-")
-        else DEFAULT_STT_MODEL
-    )
+    target_model = requested_model if requested_model.startswith("gemini-") else DEFAULT_STT_MODEL
     instruction = build_stt_prompt(language, prompt)
 
     try:
         text = await asyncio.to_thread(
-            transcribe_sync, audio_bytes, mime_type, target_model, instruction
+            transcribe_sync,
+            audio_bytes,
+            mime_type,
+            file.filename or "audio.webm",
+            target_model,
+            instruction,
         )
     except Exception as exc:
         logger.exception("Gemini transcription failed (model=%s, mime=%s)", target_model, mime_type)
@@ -268,7 +443,6 @@ async def process_document(
     mime_type = resolve_doc_mime(filename, content_type)
     suffix = Path(filename).suffix.lower()
 
-    # Pass plain text / Markdown / CSV / JSON through directly at zero API cost
     if suffix in TEXT_EXTENSIONS or mime_type.startswith("text/"):
         try:
             text = raw_bytes.decode("utf-8")

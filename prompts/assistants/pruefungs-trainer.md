@@ -16,7 +16,7 @@
   - Builtin Tools (`Knowledge Base`, `Memory`, `Notes`): `ON`
   - Knowledge: Attach **both** `KB_Lessing_Methoden_Curricula` and `KB_Francais_A2_Lessing`
   - Skill: Bind `French_Artifact_UI_Kit`
-- **Voice (TTS Voice):** `de-DE-SeraphinaMultilingualNeural`
+- **Voice (TTS Voice):** `Kore` *(Gemini 3.8 Flash TTS prebuilt multilingual voice)*
 
 ---
 
